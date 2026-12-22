@@ -1,1 +1,611 @@
+name: Build Far Lands Explorer
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Write gradle.properties
+        run: |
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'FILE_END'
+          org.gradle.jvmargs=-Xmx3G
+          org.gradle.daemon=false
+          FILE_END
+
+      - name: Write settings.gradle
+        run: |
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'FILE_END'
+          pluginManagement {
+              repositories {
+                  gradlePluginPortal()
+                  maven { url = 'https://maven.neoforged.net/releases' }
+              }
+          }
+          rootProject.name = 'farlands_explorer'
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/Destination.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/Destination.java')"
+          cat > 'src/main/java/com/farlands/explorer/Destination.java' <<'FILE_END'
+          package com.farlands.explorer;
+
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.ResourceKey;
+          import net.minecraft.world.level.Level;
+
+          public enum Destination {
+              NORTH_EDGE(Level.OVERWORLD, 0, -12_550_825),
+              SOUTH_EDGE(Level.OVERWORLD, 0, 12_550_825),
+              EAST_EDGE(Level.OVERWORLD, 12_550_825, 0),
+              WEST_EDGE(Level.OVERWORLD, -12_550_825, 0),
+              NE_CORNER(Level.OVERWORLD, 12_550_825, -12_550_825),
+              NW_CORNER(Level.OVERWORLD, -12_550_825, -12_550_825),
+              SE_CORNER(Level.OVERWORLD, 12_550_825, 12_550_825),
+              SW_CORNER(Level.OVERWORLD, -12_550_825, 12_550_825),
+              FARTHER_EDGE(Level.OVERWORLD, 25_101_650, 0),
+              FARTHER_CORNER(Level.OVERWORLD, 25_101_650, 25_101_650),
+              SPAWN(Level.OVERWORLD, 0, 0),
+              END_MAIN(Level.END, 0, 0),
+              END_INNER(Level.END, 1_050, 0),
+              END_MID(Level.END, 2_500, 0),
+              END_RING2(Level.END, 370_000, 0),
+              END_RING3(Level.END, 740_000, 0),
+              END_RING4(Level.END, 1_110_000, 0),
+              END_FAR(Level.END, 12_550_825, 0);
+
+              public final ResourceKey<Level> dimension;
+              public final int x;
+              public final int z;
+
+              Destination(ResourceKey<Level> dimension, int x, int z) {
+                  this.dimension = dimension;
+                  this.x = x;
+                  this.z = z;
+              }
+
+              public Component title() {
+                  return Component.translatable("destination.farlands_explorer." + name().toLowerCase(java.util.Locale.ROOT));
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/FarLandsExplorer.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/FarLandsExplorer.java')"
+          cat > 'src/main/java/com/farlands/explorer/FarLandsExplorer.java' <<'FILE_END'
+          package com.farlands.explorer;
+
+          import com.farlands.explorer.network.ModNetwork;
+          import com.farlands.explorer.network.OpenMenuPayload;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.level.levelgen.DensityFunction;
+          import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+          import net.neoforged.bus.api.IEventBus;
+          import net.neoforged.fml.ModContainer;
+          import net.neoforged.fml.common.Mod;
+          import net.neoforged.neoforge.common.NeoForge;
+          import net.neoforged.neoforge.event.RegisterCommandsEvent;
+          import net.neoforged.neoforge.event.level.LevelEvent;
+          import net.neoforged.neoforge.network.PacketDistributor;
+
+          @Mod(FarLandsExplorer.MOD_ID)
+          public final class FarLandsExplorer {
+              public static final String MOD_ID = "farlands_explorer";
+              public static final int PERMISSION_LEVEL = 2;
+
+              public FarLandsExplorer(IEventBus modEventBus, ModContainer modContainer) {
+                  modEventBus.addListener(ModNetwork::register);
+                  NeoForge.EVENT_BUS.addListener(this::registerCommands);
+                  NeoForge.EVENT_BUS.addListener(this::onLevelLoad);
+              }
+
+              private void registerCommands(RegisterCommandsEvent event) {
+                  event.getDispatcher().register(Commands.literal("test")
+                          .requires(source -> source.hasPermission(PERMISSION_LEVEL))
+                          .executes(context -> {
+                              ServerPlayer player = context.getSource().getPlayerOrException();
+                              PacketDistributor.sendToPlayer(player, OpenMenuPayload.INSTANCE);
+                              return 1;
+                          }));
+              }
+
+              /** Switches on the overflow for the Overworld's own noise instances only. */
+              private void onLevelLoad(LevelEvent.Load event) {
+                  if (event.getLevel() instanceof ServerLevel level && level.dimension() == Level.OVERWORLD) {
+                      DensityFunction.Visitor enable = function -> {
+                          if (function instanceof BlendedNoise) {
+                              ((FarLandsNoise) (Object) function).farlands$enable();
+                          }
+                          return function;
+                      };
+                      level.getChunkSource().randomState().router().mapAll(enable);
+                  }
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/FarLandsNoise.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/FarLandsNoise.java')"
+          cat > 'src/main/java/com/farlands/explorer/FarLandsNoise.java' <<'FILE_END'
+          package com.farlands.explorer;
+
+          public interface FarLandsNoise {
+              void farlands$enable();
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/Teleporter.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/Teleporter.java')"
+          cat > 'src/main/java/com/farlands/explorer/Teleporter.java' <<'FILE_END'
+          package com.farlands.explorer;
+
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.sounds.SoundEvents;
+          import net.minecraft.sounds.SoundSource;
+          import net.minecraft.world.effect.MobEffectInstance;
+          import net.minecraft.world.effect.MobEffects;
+          import net.minecraft.world.level.Level;
+          import net.minecraft.world.level.block.Blocks;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.level.border.WorldBorder;
+          import net.minecraft.world.level.levelgen.Heightmap;
+
+          public final class Teleporter {
+              private Teleporter() {
+              }
+
+              public static void teleport(ServerPlayer player, Destination destination) {
+                  ServerLevel level = player.server.getLevel(destination.dimension);
+                  if (level == null) {
+                      return;
+                  }
+                  int x = destination.x;
+                  int z = destination.z;
+                  if (destination == Destination.SPAWN) {
+                      x = level.getSharedSpawnPos().getX();
+                      z = level.getSharedSpawnPos().getZ();
+                  }
+                  expandBorder(player, level, x, z);
+                  level.getChunk(x >> 4, z >> 4);
+
+                  int min = level.getMinBuildHeight();
+                  int feet = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                  boolean isVoid = feet <= min;
+                  if (isVoid) {
+                      feet = 65;
+                  }
+                  feet = Math.min(feet, level.getMaxBuildHeight() - 3);
+
+                  BlockPos ground = new BlockPos(x, feet - 1, z);
+                  BlockState below = level.getBlockState(ground);
+                  if (isVoid || !below.isFaceSturdy(level, ground, Direction.UP)) {
+                      // Over void or liquid: build the platform on top of whatever is there.
+                      if (!isVoid && below.getFluidState().isEmpty()) {
+                          ground = ground.above();
+                          feet++;
+                      }
+                      BlockState platform = (level.dimension() == Level.END ? Blocks.END_STONE : Blocks.COBBLESTONE)
+                              .defaultBlockState();
+                      for (int dx = -1; dx <= 1; dx++) {
+                          for (int dz = -1; dz <= 1; dz++) {
+                              BlockPos pos = ground.offset(dx, 0, dz);
+                              BlockState state = level.getBlockState(pos);
+                              if (state.canBeReplaced() || !state.getFluidState().isEmpty()) {
+                                  level.setBlockAndUpdate(pos, platform);
+                              }
+                          }
+                      }
+                  }
+
+                  player.stopRiding();
+                  player.teleportTo(level, x + 0.5D, feet, z + 0.5D, player.getYRot(), player.getXRot());
+                  player.setDeltaMovement(0.0D, 0.0D, 0.0D);
+                  player.resetFallDistance();
+                  player.addEffect(new MobEffectInstance(MobEffects.SLOW_FALLING, 100, 0));
+                  player.addEffect(new MobEffectInstance(MobEffects.DAMAGE_RESISTANCE, 100, 4));
+                  level.playSound(null, x, feet, z, SoundEvents.ENDERMAN_TELEPORT, SoundSource.PLAYERS, 1.0F, 1.0F);
+                  player.sendSystemMessage(Component.translatable("message.farlands_explorer.arrived",
+                          destination.title(), x, feet, z));
+              }
+
+              private static void expandBorder(ServerPlayer player, ServerLevel level, int x, int z) {
+                  WorldBorder border = level.getWorldBorder();
+                  if (!border.isWithinBounds(new BlockPos(x, 0, z))) {
+                      double reach = Math.max(Math.abs(x - border.getCenterX()), Math.abs(z - border.getCenterZ()));
+                      border.setSize((reach + 64.0D) * 2.0D);
+                      player.sendSystemMessage(Component.translatable("message.farlands_explorer.border"));
+                  }
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/client/ClientHandler.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/client/ClientHandler.java')"
+          cat > 'src/main/java/com/farlands/explorer/client/ClientHandler.java' <<'FILE_END'
+          package com.farlands.explorer.client;
+
+          import net.minecraft.client.Minecraft;
+
+          public final class ClientHandler {
+              private ClientHandler() {
+              }
+
+              public static void openMenu() {
+                  Minecraft.getInstance().setScreen(new FarLandsMenuScreen());
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/client/FarLandsMenuScreen.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/client/FarLandsMenuScreen.java')"
+          cat > 'src/main/java/com/farlands/explorer/client/FarLandsMenuScreen.java' <<'FILE_END'
+          package com.farlands.explorer.client;
+
+          import com.farlands.explorer.Destination;
+          import com.farlands.explorer.network.TeleportRequestPayload;
+          import java.util.Arrays;
+          import java.util.List;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.Tooltip;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.ResourceKey;
+          import net.minecraft.world.level.Level;
+          import net.neoforged.neoforge.network.PacketDistributor;
+
+          public class FarLandsMenuScreen extends Screen {
+              private static final int WIDTH = 150;
+              private static final int TOP = 40;
+              private static final int ROW = 22;
+
+              public FarLandsMenuScreen() {
+                  super(Component.translatable("screen.farlands_explorer.other"));
+              }
+
+              private ResourceKey<Level> dimension() {
+                  return minecraft.level.dimension();
+              }
+
+              @Override
+              protected void init() {
+                  List<Destination> list = Arrays.stream(Destination.values())
+                          .filter(d -> d.dimension == dimension()).toList();
+                  if (list.isEmpty()) {
+                      addDestination(Destination.EAST_EDGE,
+                              Component.translatable("screen.farlands_explorer.to_overworld"), width / 2 - 100, 70, 200);
+                      addDestination(Destination.END_INNER,
+                              Component.translatable("screen.farlands_explorer.to_end"), width / 2 - 100, 94, 200);
+                  } else {
+                      for (int i = 0; i < list.size(); i++) {
+                          Destination d = list.get(i);
+                          int x = width / 2 + (i % 2 == 0 ? -WIDTH - 2 : 2);
+                          addDestination(d, d.title(), x, TOP + (i / 2) * ROW, WIDTH);
+                      }
+                  }
+                  addRenderableWidget(Button.builder(Component.translatable("screen.farlands_explorer.close"),
+                          button -> onClose()).bounds(width / 2 - 50, height - 26, 100, 20).build());
+              }
+
+              private void addDestination(Destination d, Component label, int x, int y, int buttonWidth) {
+                  String coords = d == Destination.SPAWN ? "World spawn, surface" : "X: " + d.x + ", Z: " + d.z;
+                  addRenderableWidget(Button.builder(label, button -> {
+                      PacketDistributor.sendToServer(new TeleportRequestPayload(d.ordinal()));
+                      onClose();
+                  }).bounds(x, y, buttonWidth, 20).tooltip(Tooltip.create(Component.literal(coords))).build());
+              }
+
+              @Override
+              public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+                  super.render(graphics, mouseX, mouseY, partialTick);
+                  String key = dimension() == Level.OVERWORLD ? "overworld" : dimension() == Level.END ? "end" : "other";
+                  graphics.drawCenteredString(font, Component.translatable("screen.farlands_explorer." + key),
+                          width / 2, 18, 0xFFFFFF);
+                  if (key.equals("other")) {
+                      graphics.drawCenteredString(font, Component.translatable("screen.farlands_explorer.other_info"),
+                              width / 2, 45, 0xAAAAAA);
+                  }
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/mixin/BlendedNoiseMixin.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/mixin/BlendedNoiseMixin.java')"
+          cat > 'src/main/java/com/farlands/explorer/mixin/BlendedNoiseMixin.java' <<'FILE_END'
+          package com.farlands.explorer.mixin;
+
+          import com.farlands.explorer.FarLandsNoise;
+          import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+          import net.minecraft.world.level.levelgen.synth.PerlinNoise;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Redirect;
+
+          /**
+           * Removes the coordinate wrap in the 3D terrain noise. ImprovedNoise then casts values past
+           * 2^31 to int, which saturates and leaves a huge "fraction", as in Beta 1.7.3.
+           * With a horizontal scale of 171.103 per block this begins near 12,550,824.
+           */
+          @Mixin(BlendedNoise.class)
+          public abstract class BlendedNoiseMixin implements FarLandsNoise {
+              @Unique
+              private volatile boolean farlands$enabled;
+
+              @Override
+              public void farlands$enable() {
+                  this.farlands$enabled = true;
+              }
+
+              @Redirect(method = "compute", at = @At(value = "INVOKE",
+                      target = "Lnet/minecraft/world/level/levelgen/synth/PerlinNoise;wrap(D)D"))
+              private double farlands$wrap(double value) {
+                  return this.farlands$enabled ? value : PerlinNoise.wrap(value);
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/network/ModNetwork.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/network/ModNetwork.java')"
+          cat > 'src/main/java/com/farlands/explorer/network/ModNetwork.java' <<'FILE_END'
+          package com.farlands.explorer.network;
+
+          import com.farlands.explorer.Destination;
+          import com.farlands.explorer.FarLandsExplorer;
+          import com.farlands.explorer.Teleporter;
+          import com.farlands.explorer.client.ClientHandler;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+          import net.neoforged.neoforge.network.registration.PayloadRegistrar;
+
+          public final class ModNetwork {
+              private ModNetwork() {
+              }
+
+              public static void register(RegisterPayloadHandlersEvent event) {
+                  PayloadRegistrar registrar = event.registrar("1");
+                  registrar.playToClient(OpenMenuPayload.TYPE, OpenMenuPayload.CODEC,
+                          (payload, context) -> ClientHandler.openMenu());
+                  registrar.playToServer(TeleportRequestPayload.TYPE, TeleportRequestPayload.CODEC, (payload, context) -> {
+                      if (!(context.player() instanceof ServerPlayer player)) {
+                          return;
+                      }
+                      if (!player.hasPermissions(FarLandsExplorer.PERMISSION_LEVEL)) {
+                          player.sendSystemMessage(Component.translatable("message.farlands_explorer.denied"));
+                          return;
+                      }
+                      Destination[] all = Destination.values();
+                      int id = payload.destination();
+                      if (id >= 0 && id < all.length) {
+                          Teleporter.teleport(player, all[id]);
+                      }
+                  });
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/network/OpenMenuPayload.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/network/OpenMenuPayload.java')"
+          cat > 'src/main/java/com/farlands/explorer/network/OpenMenuPayload.java' <<'FILE_END'
+          package com.farlands.explorer.network;
+
+          import com.farlands.explorer.FarLandsExplorer;
+          import net.minecraft.network.RegistryFriendlyByteBuf;
+          import net.minecraft.network.codec.StreamCodec;
+          import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+          import net.minecraft.resources.ResourceLocation;
+
+          public record OpenMenuPayload() implements CustomPacketPayload {
+              public static final OpenMenuPayload INSTANCE = new OpenMenuPayload();
+              public static final Type<OpenMenuPayload> TYPE =
+                      new Type<>(ResourceLocation.fromNamespaceAndPath(FarLandsExplorer.MOD_ID, "open_menu"));
+              public static final StreamCodec<RegistryFriendlyByteBuf, OpenMenuPayload> CODEC = StreamCodec.unit(INSTANCE);
+
+              @Override
+              public Type<? extends CustomPacketPayload> type() {
+                  return TYPE;
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/java/com/farlands/explorer/network/TeleportRequestPayload.java
+        run: |
+          mkdir -p "$(dirname 'src/main/java/com/farlands/explorer/network/TeleportRequestPayload.java')"
+          cat > 'src/main/java/com/farlands/explorer/network/TeleportRequestPayload.java' <<'FILE_END'
+          package com.farlands.explorer.network;
+
+          import com.farlands.explorer.FarLandsExplorer;
+          import net.minecraft.network.RegistryFriendlyByteBuf;
+          import net.minecraft.network.codec.ByteBufCodecs;
+          import net.minecraft.network.codec.StreamCodec;
+          import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+          import net.minecraft.resources.ResourceLocation;
+
+          public record TeleportRequestPayload(int destination) implements CustomPacketPayload {
+              public static final Type<TeleportRequestPayload> TYPE =
+                      new Type<>(ResourceLocation.fromNamespaceAndPath(FarLandsExplorer.MOD_ID, "teleport_request"));
+              public static final StreamCodec<RegistryFriendlyByteBuf, TeleportRequestPayload> CODEC = StreamCodec.composite(
+                      ByteBufCodecs.VAR_INT, TeleportRequestPayload::destination, TeleportRequestPayload::new);
+
+              @Override
+              public Type<? extends CustomPacketPayload> type() {
+                  return TYPE;
+              }
+          }
+          FILE_END
+
+      - name: Write src/main/resources/META-INF/neoforge.mods.toml
+        run: |
+          mkdir -p "$(dirname 'src/main/resources/META-INF/neoforge.mods.toml')"
+          cat > 'src/main/resources/META-INF/neoforge.mods.toml' <<'FILE_END'
+          modLoader="javafml"
+          loaderVersion="[4,)"
+          license="MIT"
+
+          [[mods]]
+          modId="farlands_explorer"
+          version="1.0.0"
+          displayName="Far Lands Explorer: Beyond the Edge"
+          authors="Far Lands Cartographers"
+          logoFile="assets/farlands_explorer/icon.png"
+          logoBlur=false
+          description='''
+          Long after Beta 1.7.3, the edge of the world was sealed away. This mod breaks the seal,
+          letting the terrain noise overflow once more and carrying explorers there in an instant.
+          '''
+
+          [[mixins]]
+          config="farlands_explorer.mixins.json"
+
+          [[dependencies.farlands_explorer]]
+          modId="neoforge"
+          type="required"
+          versionRange="[21.1,21.2)"
+          ordering="NONE"
+          side="BOTH"
+
+          [[dependencies.farlands_explorer]]
+          modId="minecraft"
+          type="required"
+          versionRange="[1.21.1,1.21.2)"
+          ordering="NONE"
+          side="BOTH"
+          FILE_END
+
+      - name: Write src/main/resources/assets/farlands_explorer/lang/en_us.json
+        run: |
+          mkdir -p "$(dirname 'src/main/resources/assets/farlands_explorer/lang/en_us.json')"
+          cat > 'src/main/resources/assets/farlands_explorer/lang/en_us.json' <<'FILE_END'
+          {
+            "screen.farlands_explorer.overworld": "Overworld Far Lands Destinations",
+            "screen.farlands_explorer.end": "The End \u2014 End Rings Destinations",
+            "screen.farlands_explorer.other": "Far Lands Explorer",
+            "screen.farlands_explorer.other_info": "/test destinations are available in the Overworld and The End.",
+            "screen.farlands_explorer.to_overworld": "Go to Overworld Far Lands",
+            "screen.farlands_explorer.to_end": "Go to The End Rings",
+            "screen.farlands_explorer.close": "Close",
+            "message.farlands_explorer.arrived": "Arrived at %s (%s, %s, %s)",
+            "message.farlands_explorer.denied": "You do not have permission to do that.",
+            "message.farlands_explorer.border": "World border was expanded to reach this destination.",
+            "destination.farlands_explorer.north_edge": "North Edge Far Lands",
+            "destination.farlands_explorer.south_edge": "South Edge Far Lands",
+            "destination.farlands_explorer.east_edge": "East Edge Far Lands",
+            "destination.farlands_explorer.west_edge": "West Edge Far Lands",
+            "destination.farlands_explorer.ne_corner": "North-East Corner Far Lands",
+            "destination.farlands_explorer.nw_corner": "North-West Corner Far Lands",
+            "destination.farlands_explorer.se_corner": "South-East Corner Far Lands",
+            "destination.farlands_explorer.sw_corner": "South-West Corner Far Lands",
+            "destination.farlands_explorer.farther_edge": "Farther Edge Lands",
+            "destination.farlands_explorer.farther_corner": "Farther Corner Lands",
+            "destination.farlands_explorer.spawn": "Return to Spawn",
+            "destination.farlands_explorer.end_main": "Central Main Island",
+            "destination.farlands_explorer.end_inner": "1st Outer Ring (Inner)",
+            "destination.farlands_explorer.end_mid": "1st Outer Ring (Mid)",
+            "destination.farlands_explorer.end_ring2": "2nd End Ring",
+            "destination.farlands_explorer.end_ring3": "3rd End Ring",
+            "destination.farlands_explorer.end_ring4": "4th End Ring",
+            "destination.farlands_explorer.end_far": "Far End Ring (12.55M)"
+          }
+          FILE_END
+
+      - name: Write src/main/resources/farlands_explorer.mixins.json
+        run: |
+          mkdir -p "$(dirname 'src/main/resources/farlands_explorer.mixins.json')"
+          cat > 'src/main/resources/farlands_explorer.mixins.json' <<'FILE_END'
+          {
+            "required": true,
+            "package": "com.farlands.explorer.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "mixins": ["BlendedNoiseMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          FILE_END
+
+      - name: Generate icon.png
+        run: |
+          python3 - <<'FILE_END'
+          import os, random, struct, zlib
+          random.seed(173)
+          rows = []
+          for y in range(64):
+              row = bytearray([0])
+              for x in range(64):
+                  top = 8 + (x // 4 * 7) % 9
+                  if x >= 26 and y >= top:
+                      hole = ((x // 4) * 5 + (y // 5) * 3) % 7 == 0
+                      if y < top + 3: c = (92, 148, 60)
+                      elif hole: c = (28, 24, 34)
+                      else: c = random.choice([(112, 112, 112), (96, 100, 96), (128, 128, 128), (78, 108, 62)])
+                  elif y >= 50:
+                      c = (92, 148, 60) if y < 53 else (110, 78, 52)
+                  else:
+                      c = (30 + y * 2, 24 + y, 72 + y)
+                      if y < 30 and random.random() < 0.02: c = (240, 240, 255)
+                  row += bytes(c)
+              rows.append(bytes(row))
+          def chunk(tag, data):
+              return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data))
+          path = 'src/main/resources/assets/farlands_explorer/icon.png'
+          os.makedirs(os.path.dirname(path), exist_ok=True)
+          with open(path, 'wb') as f:
+              f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0))
+                      + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b''))
+          FILE_END
+
+      - name: Check for empty files
+        run: |
+          empty=$(find src build.gradle settings.gradle gradle.properties -type f -empty)
+          if [ -n "$empty" ]; then echo "Empty files: $empty"; exit 1; fi
+
+      - name: Build
+        run: gradle build --stacktrace
+
+      - name: Publish the .jar (direct download, not zipped)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" build/libs/*.jar \
+            --target "$GITHUB_SHA" \
+            --title "Far Lands Explorer build $GITHUB_RUN_NUMBER" \
+            --notes "NeoForge 1.21.1 mod jar"

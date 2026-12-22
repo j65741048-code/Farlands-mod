@@ -609,3 +609,9 @@ jobs:
             --target "$GITHUB_SHA" \
             --title "Far Lands Explorer build $GITHUB_RUN_NUMBER" \
             --notes "NeoForge 1.21.1 mod jar"
+
+      - name: Show download link on the run page
+        run: |
+          jar=$(basename build/libs/*.jar)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT/$jar"
+          echo "## [⬇️ DOWNLOAD $jar]($url)" >> "$GITHUB_STEP_SUMMARY"

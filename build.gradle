@@ -4,33 +4,408 @@ plugins {
 }
 
 group = 'com.farlands.explorer'
-version = '1.0.0'
-base {
-    archivesName = 'farlands_explorer'
-}
-
-java {
-    toolchain.languageVersion = JavaLanguageVersion.of(21)
-}
+version = '1.1.0'
+base { archivesName = 'farlands_explorer' }
+java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
 
 neoForge {
     version = '21.1.172'
-
     runs {
         client { client() }
-        server {
-            server()
-            programArgument '--nogui'
-        }
+        server { server(); programArgument '--nogui' }
     }
-
-    mods {
-        farlands_explorer {
-            sourceSet sourceSets.main
-        }
-    }
+    mods { farlands_explorer { sourceSet sourceSets.main } }
 }
 
-tasks.withType(JavaCompile).configureEach {
-    options.encoding = 'UTF-8'
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+// ---- 1.1.0 update: these files replace or add to the ones written by build.yml ----
+def put = { String path, String text ->
+    def f = file('src/main/' + path)
+    f.parentFile.mkdirs()
+    f.setText(text.stripIndent(), 'UTF-8')
 }
+def java = { String name, String text -> put('java/com/farlands/explorer/' + name + '.java', text) }
+
+def toml = file('src/main/resources/META-INF/neoforge.mods.toml')
+toml.setText(toml.getText('UTF-8').replace('version="1.0.0"', 'version="' + version + '"'), 'UTF-8')
+
+put('resources/farlands_explorer.mixins.json', '''
+    {
+      "required": true,
+      "package": "com.farlands.explorer.mixin",
+      "compatibilityLevel": "JAVA_21",
+      "mixins": ["BlendedNoiseMixin", "FlatMixin", "EndTerrainMixin", "DecorationMixin", "DragonFightMixin"],
+      "injectors": { "defaultRequire": 1 }
+    }
+''')
+
+java('FarLandsGen', '''
+    package com.farlands.explorer;
+
+    public interface FarLandsGen {
+        void farlands$mark(long seed);
+        boolean farlands$marked();
+    }
+''')
+
+java('FarLandsExplorer', '''
+    package com.farlands.explorer;
+
+    import com.farlands.explorer.network.ModNetwork;
+    import com.farlands.explorer.network.OpenMenuPayload;
+    import net.minecraft.commands.Commands;
+    import net.minecraft.server.level.ServerLevel;
+    import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
+    import net.minecraft.world.level.Level;
+    import net.minecraft.world.level.levelgen.DensityFunction;
+    import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+    import net.neoforged.bus.api.IEventBus;
+    import net.neoforged.fml.ModContainer;
+    import net.neoforged.fml.common.Mod;
+    import net.neoforged.neoforge.common.NeoForge;
+    import net.neoforged.neoforge.event.RegisterCommandsEvent;
+    import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+    import net.neoforged.neoforge.event.level.LevelEvent;
+    import net.neoforged.neoforge.network.PacketDistributor;
+
+    @Mod(FarLandsExplorer.MOD_ID)
+    public final class FarLandsExplorer {
+        public static final String MOD_ID = "farlands_explorer";
+        public static final int PERMISSION_LEVEL = 2;
+
+        public FarLandsExplorer(IEventBus modEventBus, ModContainer modContainer) {
+            modEventBus.addListener(ModNetwork::register);
+            NeoForge.EVENT_BUS.addListener(this::registerCommands);
+            NeoForge.EVENT_BUS.addListener(this::onLevelLoad);
+            NeoForge.EVENT_BUS.addListener(this::onEntityJoin);
+        }
+
+        private void registerCommands(RegisterCommandsEvent event) {
+            event.getDispatcher().register(Commands.literal("test")
+                    .requires(source -> source.hasPermission(PERMISSION_LEVEL))
+                    .executes(context -> {
+                        PacketDistributor.sendToPlayer(context.getSource().getPlayerOrException(),
+                                OpenMenuPayload.INSTANCE);
+                        return 1;
+                    }));
+        }
+
+        private void onEntityJoin(EntityJoinLevelEvent event) {
+            if (event.getEntity() instanceof EnderDragon && event.getLevel().dimension() == Level.END) {
+                event.setCanceled(true);
+            }
+        }
+
+        private void onLevelLoad(LevelEvent.Load event) {
+            if (!(event.getLevel() instanceof ServerLevel level)) {
+                return;
+            }
+            Object generator = level.getChunkSource().getGenerator();
+            if (level.dimension() == Level.OVERWORLD) {
+                DensityFunction.Visitor enable = function -> {
+                    if (function instanceof BlendedNoise) {
+                        ((FarLandsNoise) (Object) function).farlands$enable();
+                    }
+                    return function;
+                };
+                level.getChunkSource().randomState().router().mapAll(enable);
+            }
+            boolean flatOverworld = level.dimension() == Level.OVERWORLD && level.isFlat();
+            if ((flatOverworld || level.dimension() == Level.END) && generator instanceof FarLandsGen gen) {
+                gen.farlands$mark(level.getSeed());
+            }
+        }
+    }
+''')
+
+java('Terrain', '''
+    package com.farlands.explorer;
+
+    import net.minecraft.core.BlockPos;
+    import net.minecraft.world.level.block.Blocks;
+    import net.minecraft.world.level.chunk.ChunkAccess;
+    import net.minecraft.world.level.levelgen.DensityFunction;
+    import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
+    import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+
+    public final class Terrain {
+        private static final int EDGE = 12_550_821;
+        private static final int BOTTOM = -60;
+        private static final int CELLS = 23;
+
+        public static BlendedNoise noise(long seed) {
+            BlendedNoise noise = BlendedNoise.createUnseeded(0.25, 0.125, 80.0, 160.0, 8.0)
+                    .withNewRandom(new XoroshiroRandomSource(seed));
+            ((FarLandsNoise) (Object) noise).farlands$enable();
+            return noise;
+        }
+
+        /** Builds Far Lands on top of the superflat layers. */
+        public static void farLands(ChunkAccess chunk, BlendedNoise noise) {
+            int x0 = chunk.getPos().getMinBlockX();
+            int z0 = chunk.getPos().getMinBlockZ();
+            if (Math.max(Math.abs(x0), Math.abs(x0 + 15)) < EDGE && Math.max(Math.abs(z0), Math.abs(z0 + 15)) < EDGE) {
+                return;
+            }
+            double[][][] d = new double[5][CELLS + 1][5];
+            for (int i = 0; i < 5; i++) {
+                for (int j = 0; j <= CELLS; j++) {
+                    for (int k = 0; k < 5; k++) {
+                        d[i][j][k] = noise.compute(new DensityFunction.SinglePointContext(
+                                x0 + i * 4, BOTTOM + j * 8, z0 + k * 4));
+                    }
+                }
+            }
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    if (Math.abs(x0 + x) < EDGE && Math.abs(z0 + z) < EDGE) {
+                        continue;
+                    }
+                    int depth = 0;
+                    for (int y = CELLS * 8 - 1; y >= 0; y--) {
+                        int i = x / 4;
+                        int j = y / 8;
+                        int k = z / 4;
+                        double fx = (x % 4) / 4.0;
+                        double fy = (y % 8) / 8.0;
+                        double fz = (z % 4) / 4.0;
+                        double low = lerp(fz, lerp(fx, d[i][j][k], d[i + 1][j][k]),
+                                lerp(fx, d[i][j][k + 1], d[i + 1][j][k + 1]));
+                        double high = lerp(fz, lerp(fx, d[i][j + 1][k], d[i + 1][j + 1][k]),
+                                lerp(fx, d[i][j + 1][k + 1], d[i + 1][j + 1][k + 1]));
+                        if (lerp(fy, low, high) <= 0) {
+                            depth = 0;
+                            continue;
+                        }
+                        pos.set(x0 + x, BOTTOM + y, z0 + z);
+                        chunk.setBlockState(pos, (depth == 0 ? Blocks.GRASS_BLOCK
+                                : depth < 4 ? Blocks.DIRT : Blocks.STONE).defaultBlockState(), false);
+                        depth++;
+                    }
+                }
+            }
+        }
+
+        /** Keeps the outline of the End islands but makes every one a flat slab. */
+        public static void flatEnd(ChunkAccess chunk, DensityFunction density) {
+            int x0 = chunk.getPos().getMinBlockX();
+            int z0 = chunk.getPos().getMinBlockZ();
+            BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+            for (int x = 0; x < 16; x += 2) {
+                for (int z = 0; z < 16; z += 2) {
+                    if (!(density.compute(new DensityFunction.SinglePointContext(x0 + x, 56, z0 + z)) > 0)) {
+                        continue;
+                    }
+                    for (int dx = 0; dx < 2; dx++) {
+                        for (int dz = 0; dz < 2; dz++) {
+                            for (int y = 56; y <= 60; y++) {
+                                pos.set(x0 + x + dx, y, z0 + z + dz);
+                                chunk.setBlockState(pos, Blocks.END_STONE.defaultBlockState(), false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static double lerp(double t, double a, double b) {
+            return a + t * (b - a);
+        }
+    }
+''')
+
+java('mixin/FlatMixin', '''
+    package com.farlands.explorer.mixin;
+
+    import com.farlands.explorer.FarLandsGen;
+    import com.farlands.explorer.Terrain;
+    import java.util.concurrent.CompletableFuture;
+    import net.minecraft.world.level.StructureManager;
+    import net.minecraft.world.level.chunk.ChunkAccess;
+    import net.minecraft.world.level.levelgen.FlatLevelSource;
+    import net.minecraft.world.level.levelgen.RandomState;
+    import net.minecraft.world.level.levelgen.blending.Blender;
+    import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+    import org.spongepowered.asm.mixin.Mixin;
+    import org.spongepowered.asm.mixin.Unique;
+    import org.spongepowered.asm.mixin.injection.At;
+    import org.spongepowered.asm.mixin.injection.Inject;
+    import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+    @Mixin(FlatLevelSource.class)
+    public abstract class FlatMixin implements FarLandsGen {
+        @Unique private volatile BlendedNoise farlands$noise;
+
+        @Override public void farlands$mark(long seed) { this.farlands$noise = Terrain.noise(seed); }
+        @Override public boolean farlands$marked() { return false; }
+
+        @Inject(method = "fillFromNoise", at = @At("RETURN"))
+        private void farlands$fill(Blender blender, RandomState random, StructureManager structures,
+                ChunkAccess chunk, CallbackInfoReturnable<CompletableFuture<ChunkAccess>> cir) {
+            if (this.farlands$noise != null) {
+                Terrain.farLands(chunk, this.farlands$noise);
+            }
+        }
+    }
+''')
+
+java('mixin/EndTerrainMixin', '''
+    package com.farlands.explorer.mixin;
+
+    import com.farlands.explorer.FarLandsGen;
+    import com.farlands.explorer.Terrain;
+    import java.util.concurrent.CompletableFuture;
+    import net.minecraft.world.level.StructureManager;
+    import net.minecraft.world.level.chunk.ChunkAccess;
+    import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+    import net.minecraft.world.level.levelgen.RandomState;
+    import net.minecraft.world.level.levelgen.blending.Blender;
+    import org.spongepowered.asm.mixin.Mixin;
+    import org.spongepowered.asm.mixin.Unique;
+    import org.spongepowered.asm.mixin.injection.At;
+    import org.spongepowered.asm.mixin.injection.Inject;
+    import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+    @Mixin(NoiseBasedChunkGenerator.class)
+    public abstract class EndTerrainMixin implements FarLandsGen {
+        @Unique private volatile boolean farlands$flatEnd;
+
+        @Override public void farlands$mark(long seed) { this.farlands$flatEnd = true; }
+        @Override public boolean farlands$marked() { return this.farlands$flatEnd; }
+
+        @Inject(method = "fillFromNoise", at = @At("HEAD"), cancellable = true)
+        private void farlands$fill(Blender blender, RandomState random, StructureManager structures,
+                ChunkAccess chunk, CallbackInfoReturnable<CompletableFuture<ChunkAccess>> cir) {
+            if (this.farlands$flatEnd) {
+                Terrain.flatEnd(chunk, random.router().finalDensity());
+                cir.setReturnValue(CompletableFuture.completedFuture(chunk));
+            }
+        }
+    }
+''')
+
+java('mixin/DecorationMixin', '''
+    package com.farlands.explorer.mixin;
+
+    import com.farlands.explorer.FarLandsGen;
+    import net.minecraft.world.level.StructureManager;
+    import net.minecraft.world.level.WorldGenLevel;
+    import net.minecraft.world.level.chunk.ChunkAccess;
+    import net.minecraft.world.level.chunk.ChunkGenerator;
+    import org.spongepowered.asm.mixin.Mixin;
+    import org.spongepowered.asm.mixin.injection.At;
+    import org.spongepowered.asm.mixin.injection.Inject;
+    import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+    @Mixin(ChunkGenerator.class)
+    public abstract class DecorationMixin {
+        @Inject(method = "applyBiomeDecoration", at = @At("HEAD"), cancellable = true)
+        private void farlands$noEndFeatures(WorldGenLevel level, ChunkAccess chunk,
+                StructureManager structures, CallbackInfo ci) {
+            if ((Object) this instanceof FarLandsGen gen && gen.farlands$marked()) {
+                ci.cancel();
+            }
+        }
+    }
+''')
+
+java('mixin/DragonFightMixin', '''
+    package com.farlands.explorer.mixin;
+
+    import net.minecraft.world.level.dimension.end.EndDragonFight;
+    import org.spongepowered.asm.mixin.Mixin;
+    import org.spongepowered.asm.mixin.injection.At;
+    import org.spongepowered.asm.mixin.injection.Inject;
+    import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+    @Mixin(EndDragonFight.class)
+    public abstract class DragonFightMixin {
+        @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
+        private void farlands$noDragon(CallbackInfo ci) {
+            ci.cancel();
+        }
+    }
+''')
+
+java('client/FarLandsMenuScreen', '''
+    package com.farlands.explorer.client;
+
+    import com.farlands.explorer.Destination;
+    import com.farlands.explorer.network.TeleportRequestPayload;
+    import java.util.Arrays;
+    import java.util.List;
+    import net.minecraft.client.gui.GuiGraphics;
+    import net.minecraft.client.gui.components.Button;
+    import net.minecraft.client.gui.components.Tooltip;
+    import net.minecraft.client.gui.screens.Screen;
+    import net.minecraft.network.chat.Component;
+    import net.minecraft.world.level.Level;
+    import net.neoforged.neoforge.network.PacketDistributor;
+
+    public class FarLandsMenuScreen extends Screen {
+        private Boolean end;
+
+        public FarLandsMenuScreen() {
+            super(Component.literal("FAR LANDS EXPLORER"));
+        }
+
+        @Override
+        protected void init() {
+            if (end == null) {
+                end = minecraft.level.dimension() == Level.END;
+            }
+            tab(false, "Overworld Far Lands", width / 2 - 152);
+            tab(true, "End Rings", width / 2 + 2);
+            List<Destination> list = Arrays.stream(Destination.values())
+                    .filter(d -> (d.dimension == Level.END) == end).toList();
+            for (int i = 0; i < list.size(); i++) {
+                Destination d = list.get(i);
+                String coords = d == Destination.SPAWN ? "World spawn" : "X: " + d.x + ", Z: " + d.z;
+                addRenderableWidget(Button.builder(d.title().copy().withColor(end ? 0xE5A8FF : 0x9CFF8F), b -> {
+                    PacketDistributor.sendToServer(new TeleportRequestPayload(d.ordinal()));
+                    onClose();
+                }).bounds(width / 2 + (i % 2 == 0 ? -152 : 2), 58 + i / 2 * 22, 150, 20)
+                        .tooltip(Tooltip.create(Component.literal(coords))).build());
+            }
+            addRenderableWidget(Button.builder(Component.literal("Close"), b -> onClose())
+                    .bounds(width / 2 - 50, height - 24, 100, 20).build());
+        }
+
+        private void tab(boolean isEnd, String label, int x) {
+            Button button = Button.builder(Component.literal(label), b -> {
+                end = isEnd;
+                rebuildWidgets();
+            }).bounds(x, 30, 150, 20).build();
+            button.active = end != isEnd;
+            addRenderableWidget(button);
+        }
+
+        @Override
+        public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+            int accent = end ? 0xFFB45CFF : 0xFF4DFF88;
+            g.fillGradient(0, 0, width, height, 0xF0050514, end ? 0xF02A0845 : 0xF0083A2A);
+            long time = System.currentTimeMillis();
+            for (int i = 0; i < 90; i++) {
+                int x = (int) ((i * 97L + time / (40 + i % 5 * 15)) % width);
+                int y = i * 53 % height;
+                g.fill(x, y, x + 1 + i % 2, y + 1 + i % 2, (time / 300 + i) % 7 == 0 ? accent : 0x99FFFFFF);
+            }
+            g.fill(width / 2 - 160, 26, width / 2 + 160, height - 28, 0x88000000);
+            g.renderOutline(width / 2 - 160, 26, 320, height - 54, accent);
+        }
+
+        @Override
+        public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
+            super.render(g, mouseX, mouseY, partialTick);
+            int color = System.currentTimeMillis() / 500 % 2 == 0 ? 0xFFD94A : 0xFFFFFF;
+            g.drawCenteredString(font, title, width / 2, 10, color);
+        }
+
+        @Override
+        public boolean isPauseScreen() {
+            return false;
+        }
+    }
+''')
